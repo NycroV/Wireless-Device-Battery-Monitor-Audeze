@@ -62,6 +62,7 @@ std::vector<BYTE> lastWrite;
 std::vector<std::wstring> opened;
 std::map<std::wstring, std::vector<std::vector<BYTE>>> frames;  // per collection: frames in order, the last one repeats
 std::map<std::wstring, size_t> cursor;
+std::map<int, std::vector<std::vector<BYTE>>> afterWrite;  // write number -> the script from then on (a dropped query)
 std::map<std::wstring, std::wstring> products;  // per collection; "Audeze Maxwell HID" when not set
 const char* current = "";
 
@@ -103,6 +104,7 @@ void ResetIo() {
     lastWrite.clear();
     opened.clear();
     cursor.clear();
+    afterWrite.clear();
 }
 
 // The Xbox dongle as it enumerates on Windows; `forget` starts from a headset the driver has not seen.
@@ -139,7 +141,7 @@ void Level(std::vector<std::vector<BYTE>> script, int percent, int expectedReads
     auto s = PollOnce(script, true);
     if (s.percent != percent) std::printf("  got %d%%\n", s.percent);
     CHECK(s.percent == percent && !s.asleep && s.note.empty() && !s.charging);
-    CHECK(writes == 1 && reads == expectedReads);
+    CHECK(writes == (expectedReads - 1) / 4 + 1 && reads == expectedReads);  // the query is resent every 4 reads
 }
 }  // namespace
 
@@ -154,6 +156,11 @@ void HidDev::Close() {}
 bool HidDev::Write(const std::vector<BYTE>& data, int) {
     ++writes;
     lastWrite = data;
+    auto next = afterWrite.find(writes);
+    if (next != afterWrite.end()) {
+        frames[c_.path] = next->second;
+        cursor[c_.path] = 0;
+    }
     return writeOk;
 }
 bool HidDev::GetInputReport(BYTE reportId, std::vector<BYTE>& out) {
@@ -215,7 +222,25 @@ int main() {
     current = "an acknowledgement on its own is not 0%";
     {
         auto s = PollOnce({ kAckOnly }, true);
-        CHECK(s.asleep && s.percent < 0 && s.note.empty() && reads == 10);
+        CHECK(s.asleep && s.percent < 0 && s.note.empty() && writes == 3 && reads == 12);
+    }
+
+    current = "a dropped query is sent again in the same poll (first query after the dongle is plugged in)";
+    {
+        auto ctx = XboxDongle({ kEmpty });
+        afterWrite[2] = { kAnswer51 };
+        PollAudeze(ctx);
+        CHECK(ctx.out.size() == 1 && AllClaimed(ctx));
+        CHECK(writes == 2 && reads == 5 && lastWrite == kRequest);
+        if (ctx.out.size() == 1) CHECK(ctx.out[0].percent == 51 && !ctx.out[0].asleep && ctx.out[0].note.empty());
+    }
+    current = "two dropped queries: the third one is answered";
+    {
+        auto ctx = XboxDongle({ kEmpty });
+        afterWrite[3] = { kAckOnly, kAnswer51 };
+        PollAudeze(ctx);
+        CHECK(writes == 3 && reads == 10);
+        if (ctx.out.size() == 1) CHECK(ctx.out[0].percent == 51 && ctx.out[0].note.empty());
     }
 
     current = "stuck dongle: asleep once, then the replug advice, bounded";
@@ -223,10 +248,10 @@ int main() {
         ULONGLONG took = 0;
         auto s = PollOnce({ kEmpty }, true, &took);
         CHECK(s.asleep && s.percent < 0 && s.note.empty() && s.connected);
-        CHECK(writes == 1 && reads == 10 && took < 1000);
+        CHECK(writes == 3 && reads == 12 && took < 1000);
         s = PollOnce({ kEmpty }, false, &took);
         CHECK(!s.asleep && s.percent < 0 && s.note == kNote && s.connected && !s.charging);
-        CHECK(writes == 1 && reads == 10 && took < 1000);
+        CHECK(writes == 3 && reads == 12 && took < 1000);
         s = PollOnce({ kEmpty }, false);
         CHECK(s.note == kNote);
         current = "stuck dongle: an answer clears the advice, and the count starts over";
@@ -266,7 +291,7 @@ int main() {
         ULONGLONG took = 0;
         for (bool forget : { true, false, false }) {
             auto s = PollOnce({ kOther }, forget, &took);
-            CHECK(s.asleep && s.note.empty() && reads == 10 && took < 1000);
+            CHECK(s.asleep && s.note.empty() && writes == 3 && reads == 12 && took < 1000);
         }
         auto s = PollOnce({ kEmpty, kOther, kEmpty }, true);
         s = PollOnce({ kEmpty, kOther, kEmpty }, false);
@@ -390,5 +415,5 @@ int main() {
     }
 
     if (failures) { std::printf("Audeze: %d failed checks\n", failures); return 1; }
-    std::puts("Audeze Maxwell driver tests passed (Xbox dongle, late and split answers, stuck dongle, headset off, faults, power-on 0%, PC dongle, cable, strict matching, deadline).");
+    std::puts("Audeze Maxwell driver tests passed (Xbox dongle, late and split answers, stuck dongle, headset off, dropped queries resent, faults, power-on 0%, PC dongle, cable, strict matching, deadline).");
 }

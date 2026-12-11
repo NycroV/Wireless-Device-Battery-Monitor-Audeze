@@ -122,8 +122,23 @@ the leftovers. An acknowledgement followed by zero padding has the same bytes
 with a 0 in the level's place, so a marker right after `5B 03 00` is skipped.
 
 The driver reads three frames 60 ms apart and keeps the newest level. While no
-level has come it keeps reading, up to 10 frames (about 0.6 s per poll). It
-sends nothing else: no initialisation sequence, no settings.
+level has come it sends the same query again every four frames, three queries
+at most (12 frames, about 0.75 s per poll). It sends nothing else: no
+initialisation sequence, no settings.
+
+### Dropped queries
+
+A dongle can drop a query and answer it only with empty frames, most often the
+first query after it is plugged in. Audeze HQ 3.1.126 logs the same on a 4B18
+dongle: `read command failed`, then the same command works three seconds later.
+In this fork it was seen on a 4B18 dongle (firmware 1.0.1.74, Windows 10): the
+first `--list` of the session showed the headset as asleep, and every later one
+read the level within 80 ms, including one after three minutes without any
+query. With a single query per poll, a dropped query cost a whole poll (60 s by
+default) shown as asleep, and two in a row brought up the
+[stuck dongle](#stuck-dongle) advice. The query is read-only, so resending it
+within the poll is safe; a really stuck dongle still answers all three with
+empty frames and is reported as before.
 
 There is no charging flag. A Maxwell always charges on its USB-C cable, so a
 level read over the cable is shown as charging.
@@ -187,8 +202,8 @@ driver against a simulated HID transport. It checks the exact request, the
 captured Xbox frames above (the new result wins over the leftover one; the
 cable in both its composite and HID-only layouts, and switched off with the
 renamed dongle beside it), levels
-that arrive late or split across frames, an acknowledgement on its own, the
-stuck dongle (asleep once, then the advice, cleared by an answer or an unplug),
+that arrive late or split across frames, an acknowledgement on its own, queries
+dropped once or twice and answered after a resend, the stuck dongle (asleep once, then the advice, cleared by an answer or an unplug),
 the renamed dongle with the headset off, failed reads and writes, the power-on
 0%, the PC dongle, the cable taking precedence, strict matching and the
 one-second bound per poll.

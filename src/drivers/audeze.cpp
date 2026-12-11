@@ -8,8 +8,9 @@
 //   battery marker D6 0C 00 00 <percent>.
 //   Byte 1 of an answer is the length of the new data in it, and 0 means "nothing new yet" whatever the other
 //   bytes hold (HeadsetControl, lib/devices/audeze_maxwell_device.hpp). The headset answers after 60-120 ms, so
-//   three reads 60 ms apart are always made, and while no battery marker has come the dongle is read up to 10
-//   times (about 0.6 s) before this poll gives up.
+//   three reads 60 ms apart are always made. While no battery marker has come the query is sent again every
+//   four reads, three times at most (12 reads, about 0.75 s), before this poll gives up: a dongle can drop a
+//   query, most often the first one after it is plugged in.
 // Only the single battery query (attribute 0x0CD6) is sent, which HaloBattery measured to be enough on the
 // dongle and the cable. HaloBattery falls back to HeadsetControl's 14-packet initialisation, which contains
 // one packet it could not confirm to be a pure read, so that fallback is deliberately left out here.
@@ -35,7 +36,8 @@ const Model kModels[] = { { 0x4B1A, true, L"Audeze Maxwell" }, { 0x4B1E, true, L
                           { 0x4B19, false, L"Audeze Maxwell" }, { 0x4B18, false, L"Audeze Maxwell" },
                           { 0x4B29, false, L"Audeze Maxwell 2" }, { 0x4B28, false, L"Audeze Maxwell 2" } };
 constexpr int kReads = 3;       // always made: the answer can arrive a little later; the newest frame counts
-constexpr int kMaxReads = 10;   // while no battery marker has come
+constexpr int kAttempts = 3;    // queries per poll while no battery marker has come (a dropped query is resent)
+constexpr int kAttemptReads = 4;  // reads after each query (~240 ms; the headset answers in 60-120 ms)
 constexpr int kStuckPolls = 2;  // polls in a row with only empty frames before a dongle counts as stuck
 
 // The acknowledgement 5B 03 00 D6 0C <status 00> is not a level, although it looks like the marker with 0% when
@@ -67,17 +69,24 @@ Reading ReadLevel(const HidColl& c) {
     std::vector<BYTE> req(62, 0);
     BYTE q[] = { 0x06, 0x07, 0x80, 0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C };
     std::copy(std::begin(q), std::end(q), req.begin());
-    if (!d.Write(req)) return out;
-    int frames = 0, empty = 0;
-    for (int i = 0; i < kMaxReads; i++) {  // up to ~0.6 s for a late answer (replaces sending the query twice)
-        if (i >= kReads && (out.level >= 0 || frames == 0)) break;  // answered, or the dongle cannot be read
-        Sleep(60);
-        std::vector<BYTE> r;
-        if (!d.GetInputReport(0x07, r)) continue;
-        frames++;
-        if (IsEmptyFrame(r)) empty++;
-        int l = FindLevel(r);
-        if (l >= 0) out.level = l;
+    int frames = 0, empty = 0, total = 0;
+    for (int attempt = 0; attempt < kAttempts; attempt++) {
+        // A dongle can drop a query, most often the first one after it enumerates or after a pause (Audeze
+        // HQ's own log shows the same: "read command failed", then the same command works seconds later).
+        // Seen on a 4B18 dongle: one poll answered only with empty frames, every later poll at once. So when
+        // a query brings no level, it is sent again within the same poll instead of waiting a whole poll.
+        if (!d.Write(req)) break;
+        for (int i = 0; i < kAttemptReads; i++, total++) {
+            if (total >= kReads && (out.level >= 0 || frames == 0)) break;  // answered, or the dongle cannot be read
+            Sleep(60);
+            std::vector<BYTE> r;
+            if (!d.GetInputReport(0x07, r)) continue;
+            frames++;
+            if (IsEmptyFrame(r)) empty++;
+            int l = FindLevel(r);
+            if (l >= 0) out.level = l;
+        }
+        if (out.level >= 0 || frames == 0) break;
     }
     out.silent = out.level < 0 && frames > 0 && empty == frames;
     return out;
